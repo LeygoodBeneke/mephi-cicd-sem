@@ -26,7 +26,7 @@ docker run --rm -p 8080:8080 temp-converter:local
 | Job | Что делает | Когда |
 |---|---|---|
 | `secrets` | Gitleaks — поиск секретов в истории коммитов | push / PR |
-| `sast` | Semgrep — статический анализ исходников | push / PR |
+| `sast` | CodeQL — статический анализ Java-кода, результаты в Security → Code scanning | push / PR |
 | `sca` | Trivy — CVE в Maven-зависимостях (HIGH/CRITICAL ломают сборку) | push / PR |
 | `test` | unit-тесты + API-тесты (Maven Surefire), отчёты в артефакты | push / PR |
 | `docker-build` | Hadolint, multistage-сборка образа, E2E против образа, Trivy-скан образа | push / PR |
@@ -49,7 +49,7 @@ docker run --rm -p 8080:8080 temp-converter:local
 
 ## Ansible
 
-- `ansible/playbook.yml` — идемпотентный деплой (модули `apt`, `docker_login`, `docker_image`, `docker_network`, `docker_container` декларативны; повторный запуск не создаёт дубликаты и не меняет контейнер без изменений).
+- `ansible/playbook.yml` — идемпотентный деплой (модули `apt`, `docker_image`, `docker_network`, `docker_container` декларативны; повторный запуск не создаёт дубликаты и не меняет контейнер без изменений; образ публичный в GHCR — анонимный pull без login).
 - `ansible/inventory.ini.example` — шаблон inventory; реальный генерируется в CI из Secrets.
 
 ## Образ

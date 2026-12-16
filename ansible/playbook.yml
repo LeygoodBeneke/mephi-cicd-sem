@@ -36,17 +36,13 @@
         groups: docker
         append: true
 
-    - name: Log in to GHCR
-      community.docker.docker_login:
-        registry_url: https://ghcr.io
-        username: "{{ ghcr_username }}"
-        password: "{{ ghcr_token }}"
-
     - name: Pull application image
       community.docker.docker_image:
         name: "{{ image }}"
+        # без force_source: pull выполняется только если тега нет локально —
+        # это ключ к идемпотентности (повторный прогон не тянет образ заново).
+        # Образ публичный в GHCR — анонимный pull без docker login.
         source: pull
-        force_source: true   # тег мог быть перезаписан — подтягиваем актуальный
       register: pull_result
       # ретраи на случай плавающих DNS/сетевых сбоев у хостера
       until: pull_result is succeeded

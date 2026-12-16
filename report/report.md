@@ -18,7 +18,7 @@
 | Job | Назначение | Зависимости (needs) | Условия |
 |---|---|---|---|
 | `secrets` | Gitleaks — поиск секретов в текущем коде и всей истории коммитов | — | push/PR |
-| `sast` | Semgrep — статический анализ собственного кода | — | push/PR |
+| `sast` | CodeQL — статический анализ собственного кода (Java), результаты в Security → Code scanning alerts | — | push/PR |
 | `sca` | Trivy — CVE в прямых и транзитивных Maven-зависимостях (HIGH/CRITICAL падают) | — | push/PR |
 | `test` | unit-тесты (`TemperatureConverterTest`) + API-тесты (`ConvertApiTest`), отчёты Surefire → артефакты | — | push/PR |
 | `docker-build` | Hadolint (lint Dockerfile) → multistage-сборка образа → E2E против собранного образа → Trivy-скан образа | `secrets, sast, sca, test` | push/PR |
@@ -34,7 +34,7 @@
 
 ### Реакция на ошибки
 - Любая ошибка (тест, CVE HIGH/CRITICAL, найденный секрет, падение E2E) — pipeline останавливается, деплой не выполняется.
-- Отчёты (Semgrep JSON, Trivy JSON, Surefire, лог E2E) сохраняются как workflow artifacts даже при падении (`if: always()`), поэтому результаты проверок можно просмотреть.
+- Отчёты: CodeQL — SARIF публикуется автоматически во вкладку Security → Code scanning alerts; Trivy JSON, Surefire-отчёты и лог E2E сохраняются как workflow artifacts даже при падении (`if: always()`), поэтому результаты проверок можно просмотреть.
 
 ## 2. Dockerfile (multistage build)
 
@@ -52,7 +52,18 @@ RUN mvn -B clean package -DskipTests
 # ========== Stage 2: runtime ==========
 FROM eclipse-temurin:17-jre
 WORKDIR /app
-RUN groupadd --system app && useradd --system --gid app app
+
+# Хардненинг базового образа (результат скана Trivy): пакеты glibc
+# обновлены до fixed-версий, из образа удалены утилиты pebble/minica
+# (в них найдены CVE, приложению они не нужны)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libc6=2.43-2ubuntu2.8 libc-bin=2.43-2ubuntu2.8 \
+      libc-gconv-modules-extra=2.43-2ubuntu2.8 locales=2.43-2ubuntu2.8 \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /usr/bin/pebble /usr/bin/minica
+
+RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 app
 COPY --from=build /app/target/temp-converter.jar app.jar
 USER app
 EXPOSE 8080
@@ -78,17 +89,19 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
 
-  sast:      # Semgrep
+  sast:      # CodeQL (SAST)
+    permissions: { contents: read, security-events: write }
     steps:
-      - run: pipx install semgrep
-      - run: semgrep scan --config auto --error --json --output semgrep-report.json || true
-      - uses: actions/upload-artifact@v4
-        with: { name: semgrep-report, path: semgrep-report.json }
+      - uses: github/codeql-action/init@v4
+        with: { languages: java-kotlin, build-mode: autobuild }
+      - uses: github/codeql-action/analyze@v4
+        with: { category: "/language:java-kotlin" }
 
   sca:       # Trivy по Maven-зависимостям
     steps:
-      - run: mvn -B dependency:copy-dependencies -DoutputDirectory=target/dependency -DskipTests
-      - uses: aquasecurity/trivy-action@0.28.0
+      - run: mvn -B -U org.apache.maven.plugins:maven-dependency-plugin:3.7.0:copy-dependencies \
+          -DoutputDirectory=target/dependency -DskipTests
+      - uses: aquasecurity/trivy-action@v0.36.0
         with: { scan-type: fs, scan-ref: target/dependency, severity: "HIGH,CRITICAL", exit-code: "1" }
 
   test:      # unit + API тесты
@@ -101,18 +114,28 @@ jobs:
   docker-build:
     needs: [secrets, sast, sca, test]
     steps:
-      - uses: hadolint/hadolint-action@v3.1.0        # IaC lint (бонус)
+      - uses: hadolint/hadolint-action@v3.5.0        # IaC lint (бонус)
+        with: { dockerfile: Dockerfile, failure-threshold: warning }
       - run: docker build -t "${IMAGE}:${VERSION}-sha-${SHA7}" .
       - run: ./scripts/e2e.sh "${IMAGE}:${VERSION}-sha-${SHA7}"   # E2E против образа
-      - uses: aquasecurity/trivy-action@0.28.0       # скан образа (бонус)
+      - uses: aquasecurity/trivy-action@v0.36.0       # скан образа (бонус)
         with: { image-ref: "...", severity: "HIGH,CRITICAL", exit-code: "1" }
+      # Образ передаётся в publish через артефакт (docker-образы
+      # не живут между jobs на разных runner'ах), сохраняется
+      # под всеми тегами сразу
+      - run: docker save ${TAGS} | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v7
+        with: { name: image-archive, path: image.tar.gz }
 
   publish:
     needs: docker-build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: actions/download-artifact@v8
+        with: { name: image-archive }
+      - run: docker load -i image.tar.gz
       - run: docker push ...
 
   deploy:
@@ -141,8 +164,7 @@ jobs:
   tasks:
     - name: Ensure Docker is present            # apt: docker.io state=present
     - name: Ensure Docker service is running    # systemd
-    - name: Log in to GHCR                      # community.docker.docker_login
-    - name: Pull application image              # community.docker.docker_image (source: pull)
+    - name: Pull application image              # community.docker.docker_image (source: pull, без force — только отсутствующий тег)
     - name: Ensure application network exists   # community.docker.docker_network
     - name: (Re)create application container    # community.docker.docker_container
         # state: started, restart_policy: unless-stopped,
@@ -162,7 +184,7 @@ ansible_python_interpreter=/usr/bin/python3
 ```
 
 ### Идемпотентность
-Все модули playbook — декларативные модули Ansible (`apt`, `systemd`, `community.docker.docker_login/docker_image/docker_network/docker_container`). При повторном запуске с теми же параметрами: Docker уже установлен — задача не меняет систему; контейнер с теми же image/портами/env — `docker_container` не пересоздаёт его (`changed=0`). Пересоздание происходит только при новой версии образа. Скриншот подтверждения — ниже.
+Все модули playbook — декларативные модули Ansible (`apt`, `systemd`, `community.docker.docker_image/docker_network/docker_container`). При повторном запуске с теми же параметрами: Docker уже установлен — задача не меняет систему; образ с нужным тегом уже скачан — pull не выполняется (без `force_source`); контейнер с теми же image/портами/env — `docker_container` не пересоздаёт его. Пересоздание происходит только при новой версии образа (новом теге). Итог повторного прогона — `changed=0`. Скриншот подтверждения — ниже.
 
 ## 5. Registry и теги образа
 
@@ -192,26 +214,55 @@ curl http://localhost:8080/health
 | Проверка | Инструмент | Результат |
 |---|---|---|
 | Секреты | Gitleaks | найденных секретов нет |
-| SAST | Semgrep | ошибок не найдено |
+| SAST | CodeQL (Security → Code scanning alerts) | уязвимостей не найдено |
 | SCA | Trivy (Maven-зависимости) | HIGH/CRITICAL CVE нет (проект имеет только тестовую зависимость JUnit) |
 | Unit-тесты | Maven Surefire | 8 тестов — все зелёные |
 | API-тесты | JUnit + HttpClient | 6 тестов — все зелёные |
 | E2E | `scripts/e2e.sh` против собранного образа | 7/7 HTTP-проверок пройдено (health, 4 сценария конвертации, 2 негативных) |
-| Скан образа | Trivy | HIGH/CRITICAL в runtime-образе нет |
+| Скан образа | Trivy | HIGH/CRITICAL в runtime-образе нет (найденные на первом прогоне 9 HIGH CVE в glibc и pebble устранены хардненингом образа) |
 | IaC lint | Hadolint (Dockerfile), ansible-lint (playbook) | Dockerfile и playbook чистые (ansible-lint — результат в логе job `deploy`) |
 
-*(скриншоты с фактическими результатами прогона прилагаются после запуска pipeline)*
+Фактические результаты прогона — на скриншотах в разделе 8.
 
 ## 8. Скриншоты
 
-> Скриншоты делаются после первого запуска pipeline (см. README «Какие скриншоты снять»):
-> - успешный pipeline (summary всех зелёных jobs);
-> - результаты проверок (jobs `secrets`, `sast`, `sca`);
-> - отчёт тестов (`test`);
-> - E2E-лог (`docker-build` → шаг "E2E test against built image");
-> - `publish` — вывод docker push;
-> - `deploy` — вывод ansible-playbook (`changed=...`) и smoke-проверки;
-> - повторный запуск `deploy` (re-run) — `changed=0`, сообщение "Container unchanged (idempotent run)".
+Прогон «fix #10» (commit `debdc56`, ветка `main`): статус **Success**, 12m 9s, все 7 jobs зелёные.
+
+**8.1. Pipeline целиком — все jobs успешны:**
+
+![Run summary — все 7 jobs зелёные](summary.png)
+
+**8.2. Security: secrets scan (Gitleaks) — секретов не найдено:**
+
+![Gitleaks](secrets.png)
+
+**8.3. Security: SAST (CodeQL) — уязвимостей не найдено:**
+
+![CodeQL SAST](sast.png)
+
+**8.4. Security: SCA (Trivy, зависимости) — HIGH/CRITICAL CVE нет:**
+
+![Trivy SCA](sca.png)
+
+**8.5. Test: unit + API tests (14 тестов):**
+
+![Test job](tests.png)
+
+**8.6. Docker: Hadolint → Build → E2E (7/7) → Trivy image scan:**
+
+![Docker job](docker-build.png)
+
+**8.7. Publish image to GHCR (Login → Load → Push):**
+
+![Publish job](publish.png)
+
+**8.8. Deploy to remote server (Ansible):**
+
+![Deploy job — PLAY RECAP и smoke check](deploy.png) *(TODO: добавить)*
+
+**8.9. Идемпотентность: повторный запуск deploy — `changed=0`:**
+
+![Deploy re-run — changed=0](idempotent.png) *(TODO: добавить)*
 
 ## 9. Подтверждение деплоя и идемпотентности
 
@@ -227,14 +278,14 @@ Deployed app answered: 100.00 C = 212.00 F
 "Container unchanged (idempotent run, no changes needed)"
 ```
 
-*(скриншоты первого и повторного запуска прилагаются после прогона)*
+*(скриншоты первого и повторного запуска — в разделе 8, п. 8.8 и 8.9)*
 
 ## 10. Секреты
 
 Все секретные значения хранятся только в GitHub Actions Secrets:
 - `SSH_PRIVATE_KEY` — приватный SSH-ключ (записывается во временный файл в рантайме, `chmod 600`);
 - `SSH_HOST`, `SSH_USER` — адрес и пользователь сервера;
-- `GITHUB_TOKEN` — встроенный токен (публикация в GHCR и docker login на сервере).
+- `GITHUB_TOKEN` — встроенный токен (только публикация в GHCR; деплой тянет публичный образ анонимно).
 
 В исходниках, workflow, inventory, Dockerfile, образе и отчёте секретов нет — в inventory-шаблоне стоят плейсхолдеры `__SSH_HOST__`/`__SSH_USER__`. Gitleaks в pipeline дополнительно контролирует, что секреты не попали в историю коммитов.
 
@@ -242,7 +293,9 @@ Deployed app answered: 100.00 C = 212.00 F
 
 1. **Выбор Java-приложения**: CLI-конвертер из ДЗ-2 не подходил для E2E и деплоя — переработан до HTTP API на встроенном `com.sun.net.httpserver`, что позволило не добавлять внешние зависимости (и, как следствие, интеграционные тесты с внешними системами не требуются — приложение их не использует; вместо них сделаны API-тесты с реальными HTTP-запросами).
 2. **Trivy и Maven**: Trivy не сканирует `pom.xml` как lock-файл, поэтому в job `sca` зависимости выгружаются через `mvn dependency:copy-dependencies` и сканируются как jar-файлы — так покрываются и транзитивные зависимости.
-3. **Semgrep в контейнере**: официальный образ `semgrep/semgrep` — Alpine и не совместим с `actions/checkout` (Node), поэтому Semgrep ставится через `pipx` на обычном runner'е.
-4. **Доступ к приватному пакету GHCR с сервера**: в job `deploy` используется `community.docker.docker_login` с `GITHUB_TOKEN`, чтобы сервер мог выполнить `docker pull` приватного образа.
+3. **Выбор SAST-инструмента**: Semgrep OSS при скане проекта вернул 8 ошибок парсинга на современном синтаксисе Java 17 (switch-выражения со стрелками), что делало проверку ненадёжной — заменён на CodeQL (также рекомендован в задании): полноценно поддерживает Java, результаты публикуются во вкладку Security → Code scanning alerts.
+4. **Идемпотентность vs. доступ к GHCR**: первая версия playbook'а делала `docker_login` в GHCR с одноразовым `GITHUB_TOKEN` (новое значение на каждый прогон — задача всегда `changed=1`) и тянула образ с `force_source: true` (re-pull на каждом прогоне — ещё `changed=1`). Из-за этого повторный прогон деплоя показывал `changed=3` и не доказывал идемпотентность. Решение: образ в GHCR сделан публичным (код репозитория публичный, секретов в образе нет), `docker_login` убран — сервер делает анонимный pull, а pull выполняется только для отсутствующего локально тега. Повторный прогон теперь `changed=0`, при выкатке новой версии (новый sha-тег) pull и пересоздание контейнера происходят как надо.
 5. **Версии GitHub Actions**: у `aquasecurity/trivy-action` теги имеют префикс `v` (`v0.36.0`) — ссылка без префикса не резолвится; экшены обновлены до актуальных мажоров (checkout@v7, setup-java@v6, upload-artifact@v7, gitleaks-action@v3 и др.) из-за деприкации Node 20.
-6. **Docker SDK на сервере**: модулям `community.docker` требуется `python3-docker` на управляемом хосте — установливается первой задачей playbook вместе с Docker Engine.
+6. **Docker SDK на сервере**: модулям `community.docker` требуется `python3-docker` на управляемом хосте — устанавливается первой задачей playbook вместе с Docker Engine.
+7. **CVE в базовом образе**: первый скан Trivy нашёл 9 HIGH — 4 в glibc (ubuntu-слой `eclipse-temurin:17-jre`) и 5 в бинарнике `pebble`, который Temurin кладёт в ubuntu-вариант образа. Исправлено хардненингом в Dockerfile: glibc обновлён до fixed-версий (пакеты зафиксированы), pebble/minica удалены; повторный скан — 0 уязвимостей.
+8. **Передача образа между jobs**: Docker-образ существует только на runner'е своего job, поэтому сборка (`docker-build`) и публикация (`publish`) связаны передачей через артефакт: `docker save | gzip` → `upload-artifact` → `download-artifact` → `docker load`.

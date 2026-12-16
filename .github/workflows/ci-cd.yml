@@ -332,9 +332,7 @@ jobs:
         run: |
           IMAGE=$(head -1 ../image-tags.txt)
           ansible-playbook -i inventory.ini playbook.yml \
-            --extra-vars "app_image=${IMAGE}" \
-            --extra-vars "ghcr_username=${{ github.actor }}" \
-            --extra-vars "ghcr_token=${{ secrets.GITHUB_TOKEN }}"
+            --extra-vars "app_image=${IMAGE}"
 
       - name: Smoke check deployed app from runner
         env:
