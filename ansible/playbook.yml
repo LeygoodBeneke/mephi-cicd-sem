@@ -47,6 +47,11 @@
         name: "{{ image }}"
         source: pull
         force_source: true   # тег мог быть перезаписан — подтягиваем актуальный
+      register: pull_result
+      # ретраи на случай плавающих DNS/сетевых сбоев у хостера
+      until: pull_result is succeeded
+      retries: 5
+      delay: 5
 
     # Сетевая изоляция: отдельная сеть и порт только снаружи.
     # docker_network идемпотентен — повторный запуск ничего не меняет.
