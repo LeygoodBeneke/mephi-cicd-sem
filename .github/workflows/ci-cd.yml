@@ -191,6 +191,15 @@ jobs:
           exit-code: '1'
           format: table
 
+      # Docker-образы не сохраняются между jobs (разные runner'ы), поэтому
+      # проверенный образ передаётся в job publish через артефакт
+      - name: Export image archive
+        run: docker save "${{ steps.tags.outputs.first_tag }}" | gzip > image.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-archive
+          path: image.tar.gz
+
       # Лог E2E сохраняется как артефакт
       - uses: actions/upload-artifact@v7
         if: always()
@@ -228,6 +237,15 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: image-tags
+
+      # Загружаем образ, собранный и просканированный в docker-build
+      - name: Download image archive
+        uses: actions/download-artifact@v8
+        with:
+          name: image-archive
+
+      - name: Load image
+        run: docker load -i image.tar.gz
 
       - name: Push image
         run: |
