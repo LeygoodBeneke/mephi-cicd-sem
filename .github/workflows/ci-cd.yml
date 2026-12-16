@@ -74,9 +74,22 @@ jobs:
           java-version: '17'
           cache: maven
       # Trivy сканирует jar-файлы: выгружаем все прямые и транзитивные
-      # зависимости Maven в target/dependency и проверяем их на CVE
+      # зависимости Maven в target/dependency и проверяем их на CVE.
+      # Явные координаты плагина + -U (игнорировать кэшированные ошибки
+      # резолва) + ретраи — защита от сбойных метаданных/сетевых сбоев.
       - name: Export Maven dependencies
-        run: mvn -B dependency:copy-dependencies -DoutputDirectory=target/dependency -DskipTests
+        run: |
+          for i in 1 2 3; do
+            mvn -B -U org.apache.maven.plugins:maven-dependency-plugin:3.7.0:copy-dependencies \
+              -DoutputDirectory=target/dependency -DskipTests && break
+            if [ "$i" = 3 ]; then
+              echo "Failed to export dependencies after 3 attempts" >&2
+              exit 1
+            fi
+            echo "Attempt $i failed, retrying..."
+            sleep 5
+          done
+          ls -la target/dependency/
       - name: Trivy dependencies scan (CRITICAL/HIGH fail the build)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
