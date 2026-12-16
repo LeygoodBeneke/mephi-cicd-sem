@@ -205,9 +205,10 @@ jobs:
           format: table
 
       # Docker-образы не сохраняются между jobs (разные runner'ы), поэтому
-      # проверенный образ передаётся в job publish через артефакт
+      # проверенный образ передаётся в job publish через артефакт.
+      # Сохраняем под ВСЕМИ тегами — docker load восстановит их все.
       - name: Export image archive
-        run: docker save "${{ steps.tags.outputs.first_tag }}" | gzip > image.tar.gz
+        run: docker save ${{ steps.tags.outputs.tags }} | gzip > image.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: image-archive
