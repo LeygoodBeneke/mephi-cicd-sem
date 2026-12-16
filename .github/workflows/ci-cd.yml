@@ -34,45 +34,31 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   sast:
-    name: "Security: SAST (Semgrep)"
+    name: "Security: SAST (CodeQL)"
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write   # публикация результатов в Security -> Code scanning alerts
     steps:
       - name: Checkout sources
         uses: actions/checkout@v7
-      - name: Install Semgrep
-        run: pipx install semgrep
-      # Скан без --error: отчёт JSON формируется всегда, даже при findings,
-      # и доступен как артефакт; вывод дублируется в лог job'а.
-      - name: Semgrep scan
-        run: |
-          set +e
-          semgrep scan --config auto --json --output semgrep-report.json
-          code=$?
-          echo "semgrep exit code: ${code}"
-          [ -f semgrep-report.json ] || { echo "No report produced"; exit 1; }
-      - name: Semgrep summary
-        run: |
-          echo "Scan errors: $(jq '.errors | length' semgrep-report.json)"
-          echo "Findings:    $(jq '.results | length' semgrep-report.json)"
-          jq -r '.results[] | "\(.check_id) | \(.path):\(.start.line) | \(.extra.message)"' semgrep-report.json || true
-          jq -r '.errors[]?.message' semgrep-report.json || true
-      # Ломаем сборку только на реальных ошибках скана; findings видны
-      # в логе и артефакте для просмотра.
-      - name: Enforce no scan errors
-        run: |
-          ERR=$(jq '.errors | length' semgrep-report.json)
-          if [ "$ERR" != "0" ]; then
-            echo "Semgrep scan failed with ${ERR} error(s)" >&2
-            exit 1
-          fi
-          echo "Semgrep scan completed successfully"
-      - name: Upload Semgrep report
-        if: always()
-        uses: actions/upload-artifact@v7
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
         with:
-          name: semgrep-report
-          path: semgrep-report.json
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      # Инициализация базы CodeQL: язык Java, сборка определяется автоматически (Maven)
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: autobuild
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: "/language:java-kotlin"
 
   sca:
     name: "Security: SCA (Trivy, dependencies)"
