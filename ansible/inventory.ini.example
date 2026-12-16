@@ -1,0 +1,8 @@
+# Шаблон inventory. Реальные значения НЕ хранятся в репозитории:
+# адрес сервера и пользователь подставляются из GitHub Actions Secrets
+# (SECRETS.SSH_HOST, SECRETS.SSH_USER) при запуске workflow.
+[app]
+deploy ansible_host=__SSH_HOST__ ansible_user=__SSH_USER__
+
+[app:vars]
+ansible_python_interpreter=/usr/bin/python3

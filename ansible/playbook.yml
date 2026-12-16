@@ -1,0 +1,93 @@
+---
+# Идемпотентный деплой опубликованного Docker-образа на удалённый сервер.
+# Модули community.docker декларативны: повторный запуск с теми же
+# параметрами не создаёт дублирующих контейнеров и не делает лишних изменений.
+- name: Deploy temperature converter API
+  hosts: app
+  become: true
+
+  vars:
+    app_name: temp-converter
+    app_port: 8080
+    image: "{{ app_image }}"   # передаётся через --extra-vars из GitHub Actions
+
+  tasks:
+    - name: Ensure Docker is present
+      ansible.builtin.apt:
+        name: docker.io
+        state: present
+        update_cache: true
+      when: ansible_facts['os_family'] == "Debian"
+
+    - name: Ensure Docker service is running and enabled
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    # Контейнер приложения запускается от непривилегированного пользователя
+    # (USER app в Dockerfile), но docker CLI нужно читать из root home —
+    # поэтому даем пользователю ansible доступ к docker через группу.
+    - name: Ensure deploy user is in docker group
+      ansible.builtin.user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: true
+
+    - name: Log in to GHCR
+      community.docker.docker_login:
+        registry_url: https://ghcr.io
+        username: "{{ ghcr_username }}"
+        password: "{{ ghcr_token }}"
+
+    - name: Pull application image
+      community.docker.docker_image:
+        name: "{{ image }}"
+        source: pull
+        force_source: true   # тег мог быть перезаписан — подтягиваем актуальный
+
+    # Сетевая изоляция: отдельная сеть и порт только снаружи.
+    # docker_network идемпотентен — повторный запуск ничего не меняет.
+    - name: Ensure application network exists
+      community.docker.docker_network:
+        name: "{{ app_name }}-net"
+
+    - name: (Re)create application container
+      community.docker.docker_container:
+        name: "{{ app_name }}"
+        image: "{{ image }}"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: "{{ app_name }}-net"
+        published_ports:
+          - "{{ app_port }}:8080"
+        env:
+          PORT: "8080"
+        comparisons:
+          # Форсировать пересоздание только если изменились image/порты/env
+          '*': strict
+      register: container
+
+    - name: Wait for application to become healthy
+      ansible.builtin.uri:
+        url: "http://localhost:{{ app_port }}/health"
+        status_code: 200
+      register: health
+      until: health.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Smoke check — useful user scenario via API
+      ansible.builtin.uri:
+        url: "http://localhost:{{ app_port }}/convert?value=100&from=C&to=F"
+        status_code: 200
+        return_content: true
+      register: convert
+      failed_when: "'212.00' not in convert.content"
+
+    - name: Report container state
+      ansible.builtin.debug:
+        msg: >-
+          {{ container.changed | ternary('Container recreated (new version deployed)',
+          'Container unchanged (idempotent run, no changes needed)') }}
