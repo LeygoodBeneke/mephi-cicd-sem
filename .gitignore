@@ -1,0 +1,6 @@
+e2e-report/
+ansible/inventory.ini
+target/
+.idea/
+*.iml
+.DS_Store
