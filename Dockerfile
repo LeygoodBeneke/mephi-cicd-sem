@@ -21,6 +21,20 @@ FROM eclipse-temurin:17-jre
 
 WORKDIR /app
 
+# Хардненинг базового образа (результат скана Trivy):
+# - обновляем пакеты glibc до версий с исправленными CVE (HIGH);
+# - удаляем pebble/minica — утилиты, которые Temurin кладёт в ubuntu-вариант образа,
+#   приложению они не нужны, но содержат уязвимости.
+# Версии пакетов зафиксированы (hadolint DL3008).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libc6=2.43-2ubuntu2.8 \
+      libc-bin=2.43-2ubuntu2.8 \
+      libc-gconv-modules-extra=2.43-2ubuntu2.8 \
+      locales=2.43-2ubuntu2.8 \
+ && rm -rf /var/lib/apt/lists/* \
+ && rm -f /usr/bin/pebble /usr/bin/minica
+
 # Непривилегированный пользователь для запуска приложения
 # (числовые UID/GID — иначе не резолвятся на некоторых хостах, см. DL3066)
 RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 app
