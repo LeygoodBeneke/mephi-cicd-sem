@@ -22,7 +22,8 @@ FROM eclipse-temurin:17-jre
 WORKDIR /app
 
 # Непривилегированный пользователь для запуска приложения
-RUN groupadd --system app && useradd --system --gid app app
+# (числовые UID/GID — иначе не резолвятся на некоторых хостах, см. DL3066)
+RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid 10001 app
 
 # В runtime попадает только собранный jar
 COPY --from=build /app/target/temp-converter.jar app.jar
