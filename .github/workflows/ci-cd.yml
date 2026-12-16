@@ -1,0 +1,296 @@
+name: CI/CD
+
+# Логика триггеров:
+# - push в любую ветку: полный прогон; публикация образа и деплой — только из main;
+# - pull_request: проверки и тесты без публикации (ветки до слива в main).
+on:
+  push:
+  pull_request:
+  # Ручной запуск — удобно для демонстрации идемпотентности деплоя
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  APP_VERSION: "2.0.0"   # синхронизировано с pom.xml
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------- ЭТАП 1. Безопасность: независимые проверки, идут параллельно ----------
+  secrets:
+    name: "Security: secrets scan (Gitleaks)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # полная история — Gitleaks сканирует и прошлые коммиты
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: "Security: SAST (Semgrep)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Install Semgrep
+        run: pipx install semgrep
+      # --error: ненулевой код выхода при findings -> job падает.
+      # JSON-отчёт всё равно сохраняется и доступен как артефакт.
+      - name: Semgrep scan
+        run: |
+          semgrep scan --config auto --error --json --output semgrep-report.json
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+
+  sca:
+    name: "Security: SCA (Trivy, dependencies)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      # Trivy сканирует jar-файлы: выгружаем все прямые и транзитивные
+      # зависимости Maven в target/dependency и проверяем их на CVE
+      - name: Export Maven dependencies
+        run: mvn -B dependency:copy-dependencies -DoutputDirectory=target/dependency -DskipTests
+      - name: Trivy dependencies scan (CRITICAL/HIGH fail the build)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: target/dependency
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+      # Полный отчёт по всем severity — артефактом
+      - name: Trivy full report
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: target/dependency
+          format: json
+          output: trivy-fs-report.json
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-fs-report
+          path: trivy-fs-report.json
+
+  # ---------- ЭТАП 2. Тестирование ----------
+  test:
+    name: "Test: unit + API tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run unit and API tests
+        run: mvn -B verify
+
+      # Отчёты тестов сохраняются как артефакты
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: target/surefire-reports/
+
+  # ---------- ЭТАП 3. Сборка образа + E2E + сканирование образа ----------
+  docker-build:
+    name: "Docker: build, E2E, image scan"
+    needs: [secrets, sast, sca, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Вычисляем понятные теги: версия из pom + короткий sha коммита.
+      # Для push в main дополнительно 2.0.0 и latest.
+      - name: Compute image tags
+        id: tags
+        env:
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          SHA_SHORT="${GIT_SHA::7}"
+          IMAGE=$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
+          TAGS="${IMAGE}:${APP_VERSION}-sha-${SHA_SHORT}"
+          if [ "${GIT_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS} ${IMAGE}:${APP_VERSION} ${IMAGE}:latest"
+          fi
+          {
+            echo "image=${IMAGE}"
+            echo "first_tag=${TAGS%% *}"
+            echo "tags=${TAGS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Image: ${IMAGE}"
+          echo "Tags:  ${TAGS}"
+
+      - name: Build image
+        run: |
+          args=()
+          for tag in ${{ steps.tags.outputs.tags }}; do
+            args+=(-t "$tag")
+          done
+          docker build "${args[@]}" .
+
+      # E2E-сценарий через HTTP API против собранного образа,
+      # который затем будет опубликован.
+      - name: E2E test against built image
+        run: chmod +x scripts/e2e.sh && ./scripts/e2e.sh "${{ steps.tags.outputs.first_tag }}"
+
+      # Дополнительная проверка: сканирование runtime-образа на уязвимости
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.tags.outputs.first_tag }}
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+
+      # Лог E2E сохраняется как артефакт
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-report
+          path: e2e-report/
+
+    # Сохраняем теги для последующих jobs
+      - name: Save tags for next jobs
+        run: echo "${{ steps.tags.outputs.tags }}" > image-tags.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-tags
+          path: image-tags.txt
+
+  # ---------- ЭТАП 4. Публикация в Registry (только main) ----------
+  publish:
+    name: Publish image to GHCR
+    needs: docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download image tags
+        uses: actions/download-artifact@v4
+        with:
+          name: image-tags
+
+      - name: Push image
+        run: |
+          for tag in $(cat image-tags.txt); do
+            docker push "$tag"
+          done
+          echo "Published: $(cat image-tags.txt)"
+
+  # ---------- ЭТАП 5. Деплой на удалённый сервер через Ansible (только main) ----------
+  deploy:
+    name: Deploy to remote server (Ansible)
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read   # GITHUB_TOKEN нужен для docker login в приватный пакет GHCR
+    environment: production
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Download image tags
+        uses: actions/download-artifact@v4
+        with:
+          name: image-tags
+
+      - name: Install Ansible and Docker collection
+        run: |
+          pipx install ansible-core || pip install --user ansible-core
+          ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Prepare SSH key and inventory (from Secrets)
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          cat > ansible/inventory.ini <<EOF
+          [app]
+          deploy ansible_host=${SSH_HOST} ansible_user=${SSH_USER}
+
+          [app:vars]
+          ansible_python_interpreter=/usr/bin/python3
+          EOF
+          chmod 600 ansible/inventory.ini
+
+      - name: Run Ansible playbook
+        working-directory: ansible
+        env:
+          ANSIBLE_PRIVATE_KEY_FILE: ~/.ssh/deploy_key
+          ANSIBLE_HOST_KEY_CHECKING: "False"
+        run: |
+          IMAGE=$(head -1 ../image-tags.txt)
+          ansible-playbook -i inventory.ini playbook.yml \
+            --extra-vars "app_image=${IMAGE}" \
+            --extra-vars "ghcr_username=${{ github.actor }}" \
+            --extra-vars "ghcr_token=${{ secrets.GITHUB_TOKEN }}"
+
+      - name: Smoke check deployed app from runner
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+        run: |
+          printf '%s\n' "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          response=$(ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no \
+            "${{ secrets.SSH_USER }}@${SSH_HOST}" \
+            "curl -fsS http://localhost:8080/convert?value=100'&'from=C'&'to=F")
+          echo "Deployed app answered: ${response}"
+          [ "${response}" = "100.00 C = 212.00 F" ]
