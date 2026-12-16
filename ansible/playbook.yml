@@ -12,9 +12,11 @@
     image: "{{ app_image }}"   # передаётся через --extra-vars из GitHub Actions
 
   tasks:
-    - name: Ensure Docker is present
+    - name: Ensure Docker and Docker Python SDK are present
       ansible.builtin.apt:
-        name: docker.io
+        name:
+          - docker.io
+          - python3-docker   # нужен модулям community.docker на управляемом хосте
         state: present
         update_cache: true
       when: ansible_facts['os_family'] == "Debian"

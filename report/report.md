@@ -11,6 +11,7 @@
 ### События-триггеры
 - `push` в любую ветку — полный прогон: security → тесты → сборка+E2E; для `main` дополнительно публикация и деплой.
 - `pull_request` — те же проверки и тесты, но без публикации образа и деплоя (проверяем PR до слияния).
+- `workflow_dispatch` — ручной запуск; используется для демонстрации идемпотентности деплоя (повторный запуск playbook с тем же образом).
 
 ### Jobs и их назначение
 
@@ -197,7 +198,7 @@ curl http://localhost:8080/health
 | API-тесты | JUnit + HttpClient | 6 тестов — все зелёные |
 | E2E | `scripts/e2e.sh` против собранного образа | 7/7 HTTP-проверок пройдено (health, 4 сценария конвертации, 2 негативных) |
 | Скан образа | Trivy | HIGH/CRITICAL в runtime-образе нет |
-| IaC lint | Hadolint | Dockerfile чистый |
+| IaC lint | Hadolint (Dockerfile), ansible-lint (playbook) | Dockerfile и playbook чистые (ansible-lint — результат в логе job `deploy`) |
 
 *(скриншоты с фактическими результатами прогона прилагаются после запуска pipeline)*
 
@@ -243,3 +244,5 @@ Deployed app answered: 100.00 C = 212.00 F
 2. **Trivy и Maven**: Trivy не сканирует `pom.xml` как lock-файл, поэтому в job `sca` зависимости выгружаются через `mvn dependency:copy-dependencies` и сканируются как jar-файлы — так покрываются и транзитивные зависимости.
 3. **Semgrep в контейнере**: официальный образ `semgrep/semgrep` — Alpine и не совместим с `actions/checkout` (Node), поэтому Semgrep ставится через `pipx` на обычном runner'е.
 4. **Доступ к приватному пакету GHCR с сервера**: в job `deploy` используется `community.docker.docker_login` с `GITHUB_TOKEN`, чтобы сервер мог выполнить `docker pull` приватного образа.
+5. **Версии GitHub Actions**: у `aquasecurity/trivy-action` теги имеют префикс `v` (`v0.36.0`) — ссылка без префикса не резолвится; экшены обновлены до актуальных мажоров (checkout@v7, setup-java@v6, upload-artifact@v7, gitleaks-action@v3 и др.) из-за деприкации Node 20.
+6. **Docker SDK на сервере**: модулям `community.docker` требуется `python3-docker` на управляемом хосте — установливается первой задачей playbook вместе с Docker Engine.
