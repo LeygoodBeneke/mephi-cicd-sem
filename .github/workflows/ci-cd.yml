@@ -290,7 +290,8 @@ jobs:
       - name: Install Ansible and Docker collection
         run: |
           pipx install ansible-core
-          ansible-galaxy collection install -r ansible/requirements.yml
+          # -p: общий путь коллекций — чтобы их видели и ansible-core, и ansible-lint (у него свой venv)
+          ansible-galaxy collection install -p "$HOME/.ansible/collections" -r ansible/requirements.yml
 
       - name: Lint Ansible playbook (ansible-lint)
         run: |
@@ -303,6 +304,14 @@ jobs:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
         run: |
+          if [ -z "${SSH_KEY}" ]; then
+            echo "::error::Secret SSH_PRIVATE_KEY is not set. Add it: Settings -> Secrets and variables -> Actions -> New repository secret"
+            exit 1
+          fi
+          if [ -z "${SSH_HOST}" ] || [ -z "${SSH_USER}" ]; then
+            echo "::error::Secrets SSH_HOST and SSH_USER are not set. Add them: Settings -> Secrets and variables -> Actions -> New repository secret"
+            exit 1
+          fi
           mkdir -p ~/.ssh
           printf '%s\n' "${SSH_KEY}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
