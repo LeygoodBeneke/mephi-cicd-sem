@@ -290,13 +290,17 @@ jobs:
       - name: Install Ansible and Docker collection
         run: |
           pipx install ansible-core
-          # Явный путь: на него ссылается шаг ansible-lint (ANSIBLE_COLLECTIONS_PATH)
-          ansible-galaxy collection install -p "$HOME/.ansible/collections" -r ansible/requirements.yml
+          # --force обязателен: в образе ubuntu-latest уже стоит community-пакет ansible
+          # (pipx) со встроенной community.docker. Его ansible-galaxy без --force решает,
+          # что коллекция "уже установлена", и ничего не кладёт в общий каталог — а
+          # ansible-lint живёт в отдельном venv со своим ansible-core и её не видит.
+          ansible-galaxy collection install --force \
+            -p "$HOME/.ansible/collections" -r ansible/requirements.yml
+          # защита от тихого "Nothing to do": коллекция должна физически лежать в каталоге
+          test -d "$HOME/.ansible/collections/ansible_collections/community/docker"
 
-      # В CI ansible-lint не находил community.docker из ~/.ansible/collections
-      # (syntax-check: "couldn't resolve module/action"). --offline отключает установку
-      # и изоляцию зависимостей, ANSIBLE_COLLECTIONS_PATH явно указывает на каталог
-      # с уже установленной коллекцией.
+      # --offline отключает автоустановку зависимостей и режим изоляции,
+      # ANSIBLE_COLLECTIONS_PATH явно указывает на каталог с коллекцией из шага выше.
       - name: Lint Ansible playbook (ansible-lint)
         run: |
           pipx install ansible-lint
