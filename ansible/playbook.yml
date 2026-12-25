@@ -36,6 +36,15 @@
         groups: docker
         append: true
 
+    # Образ публичный, поэтому учётка GHCR на сервере не нужна — и даже вредна:
+    # протухший токен от старого docker_login заставляет docker-py отправлять его
+    # в GHCR, и реестр отвечает 403 denied даже на публичный образ (anonymous fallback
+    # нет). Logout идемпотентен: если учётных данных нет — changed=false.
+    - name: Ensure no stale GHCR credentials (image is public, pull is anonymous)
+      community.docker.docker_login:
+        registry_url: ghcr.io
+        state: absent
+
     - name: Pull application image
       community.docker.docker_image:
         name: "{{ image }}"

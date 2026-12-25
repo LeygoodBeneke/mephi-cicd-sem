@@ -290,10 +290,10 @@ jobs:
       - name: Install Ansible and Docker collection
         run: |
           pipx install ansible-core
-          # --force обязателен: в образе ubuntu-latest уже стоит community-пакет ansible
-          # (pipx) со встроенной community.docker. Его ansible-galaxy без --force решает,
-          # что коллекция "уже установлена", и ничего не кладёт в общий каталог — а
-          # ansible-lint живёт в отдельном venv со своим ansible-core и её не видит.
+          # --force обязателен: без него на ubuntu-latest коллекция не попадала в общий
+          # каталог (ansible-galaxy раннера считает её уже установленной рядом с
+          # предустановленным Ansible), и ansible-lint из своего venv падал с
+          # "couldn't resolve module/action".
           ansible-galaxy collection install --force \
             -p "$HOME/.ansible/collections" -r ansible/requirements.yml
           # защита от тихого "Nothing to do": коллекция должна физически лежать в каталоге
