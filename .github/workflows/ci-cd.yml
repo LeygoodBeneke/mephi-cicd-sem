@@ -290,13 +290,18 @@ jobs:
       - name: Install Ansible and Docker collection
         run: |
           pipx install ansible-core
-          # -p: общий путь коллекций — чтобы их видели и ansible-core, и ansible-lint (у него свой venv)
+          # Явный путь: на него ссылается шаг ansible-lint (ANSIBLE_COLLECTIONS_PATH)
           ansible-galaxy collection install -p "$HOME/.ansible/collections" -r ansible/requirements.yml
 
+      # В CI ansible-lint не находил community.docker из ~/.ansible/collections
+      # (syntax-check: "couldn't resolve module/action"). --offline отключает установку
+      # и изоляцию зависимостей, ANSIBLE_COLLECTIONS_PATH явно указывает на каталог
+      # с уже установленной коллекцией.
       - name: Lint Ansible playbook (ansible-lint)
         run: |
           pipx install ansible-lint
-          ansible-lint ansible/playbook.yml || true   # bonus-проверка, результат в логе
+          ANSIBLE_COLLECTIONS_PATH="$HOME/.ansible/collections" \
+            ansible-lint --offline ansible/playbook.yml
 
       - name: Prepare SSH key and inventory (from Secrets)
         env:
