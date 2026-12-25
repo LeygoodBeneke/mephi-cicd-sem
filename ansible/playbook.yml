@@ -10,6 +10,10 @@
     app_name: temp-converter
     app_port: 8080
     image: "{{ app_image }}"   # передаётся через --extra-vars из GitHub Actions
+    # Учётные данные GHCR приходят из GitHub Actions через environment
+    # (GITHUB_TOKEN с правом packages:read). Без них pull будет анонимным.
+    ghcr_user: "{{ lookup('env', 'GHCR_USER') | default('', true) }}"
+    ghcr_token: "{{ lookup('env', 'GHCR_TOKEN') | default('', true) }}"
 
   tasks:
     - name: Ensure Docker and Docker Python SDK are present
@@ -36,70 +40,83 @@
         groups: docker
         append: true
 
-    # Образ публичный, поэтому учётка GHCR на сервере не нужна — и даже вредна:
-    # протухший токен от старого docker_login заставляет docker-py отправлять его
-    # в GHCR, и реестр отвечает 403 denied даже на публичный образ (anonymous fallback
-    # нет). Logout идемпотентен: если учётных данных нет — changed=false.
-    - name: Ensure no stale GHCR credentials (image is public, pull is anonymous)
+    # Образ публичный, но анонимный pull с сервера GHCR стал отклонять
+    # (403 "denied"), поэтому тянем его с токеном. Аутентификация — не изменение
+    # состояния приложения: changed_when: false сохраняет идемпотентность
+    # (иначе каждый прогон давал бы changed=1 из-за нового значения токена).
+    # Токен не остаётся на сервере: logout выполняется в блоке always ниже.
+    - name: Log in to GHCR with the CI token (not stored permanently)
       community.docker.docker_login:
         registry_url: ghcr.io
-        state: absent
+        username: "{{ ghcr_user }}"
+        password: "{{ ghcr_token }}"
+      changed_when: false
+      when: ghcr_token | length > 0
 
-    - name: Pull application image
-      community.docker.docker_image:
-        name: "{{ image }}"
-        # без force_source: pull выполняется только если тега нет локально —
-        # это ключ к идемпотентности (повторный прогон не тянет образ заново).
-        # Образ публичный в GHCR — анонимный pull без docker login.
-        source: pull
-      register: pull_result
-      # ретраи на случай плавающих DNS/сетевых сбоев у хостера
-      until: pull_result is succeeded
-      retries: 5
-      delay: 5
+    - name: Deploy the image and the container
+      block:
+        - name: Pull application image
+          community.docker.docker_image:
+            name: "{{ image }}"
+            # без force_source: pull выполняется только если тега нет локально —
+            # это ключ к идемпотентности (повторный прогон не тянет образ заново).
+            source: pull
+          register: pull_result
+          # ретраи на случай плавающих DNS/сетевых сбоев у хостера
+          until: pull_result is succeeded
+          retries: 5
+          delay: 5
 
-    # Сетевая изоляция: отдельная сеть и порт только снаружи.
-    # docker_network идемпотентен — повторный запуск ничего не меняет.
-    - name: Ensure application network exists
-      community.docker.docker_network:
-        name: "{{ app_name }}-net"
+        # Сетевая изоляция: отдельная сеть и порт только снаружи.
+        # docker_network идемпотентен — повторный запуск ничего не меняет.
+        - name: Ensure application network exists
+          community.docker.docker_network:
+            name: "{{ app_name }}-net"
 
-    - name: (Re)create application container
-      community.docker.docker_container:
-        name: "{{ app_name }}"
-        image: "{{ image }}"
-        state: started
-        restart_policy: unless-stopped
-        networks:
-          - name: "{{ app_name }}-net"
-        published_ports:
-          - "{{ app_port }}:8080"
-        env:
-          PORT: "8080"
-        comparisons:
-          # Форсировать пересоздание только если изменились image/порты/env
-          '*': strict
-      register: container
+        - name: (Re)create application container
+          community.docker.docker_container:
+            name: "{{ app_name }}"
+            image: "{{ image }}"
+            state: started
+            restart_policy: unless-stopped
+            networks:
+              - name: "{{ app_name }}-net"
+            published_ports:
+              - "{{ app_port }}:8080"
+            env:
+              PORT: "8080"
+            comparisons:
+              # Форсировать пересоздание только если изменились image/порты/env
+              '*': strict
+          register: container
 
-    - name: Wait for application to become healthy
-      ansible.builtin.uri:
-        url: "http://localhost:{{ app_port }}/health"
-        status_code: 200
-      register: health
-      until: health.status == 200
-      retries: 30
-      delay: 2
+        - name: Wait for application to become healthy
+          ansible.builtin.uri:
+            url: "http://localhost:{{ app_port }}/health"
+            status_code: 200
+          register: health
+          until: health.status == 200
+          retries: 30
+          delay: 2
 
-    - name: Smoke check — useful user scenario via API
-      ansible.builtin.uri:
-        url: "http://localhost:{{ app_port }}/convert?value=100&from=C&to=F"
-        status_code: 200
-        return_content: true
-      register: convert
-      failed_when: "'212.00' not in convert.content"
+        - name: Smoke check — useful user scenario via API
+          ansible.builtin.uri:
+            url: "http://localhost:{{ app_port }}/convert?value=100&from=C&to=F"
+            status_code: 200
+            return_content: true
+          register: convert
+          failed_when: "'212.00' not in convert.content"
 
-    - name: Report container state
-      ansible.builtin.debug:
-        msg: >-
-          {{ container.changed | ternary('Container recreated (new version deployed)',
-          'Container unchanged (idempotent run, no changes needed)') }}
+        - name: Report container state
+          ansible.builtin.debug:
+            msg: >-
+              {{ container.changed | ternary('Container recreated (new version deployed)',
+              'Container unchanged (idempotent run, no changes needed)') }}
+
+      always:
+        - name: Log out of GHCR (token must not stay on the server)
+          community.docker.docker_login:
+            registry_url: ghcr.io
+            state: absent
+          changed_when: false
+          when: ghcr_token | length > 0

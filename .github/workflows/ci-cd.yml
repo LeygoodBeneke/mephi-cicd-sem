@@ -338,6 +338,9 @@ jobs:
         env:
           ANSIBLE_PRIVATE_KEY_FILE: ~/.ssh/deploy_key
           ANSIBLE_HOST_KEY_CHECKING: "False"
+          # GITHUB_TOKEN с правом packages:read — им плейбук логинится в GHCR для pull
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           IMAGE=$(head -1 ../image-tags.txt)
           ansible-playbook -i inventory.ini playbook.yml \
